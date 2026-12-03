@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+import getpass
+import glob
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+from collections import deque
+from urllib.parse import unquote, urlparse
+
+
+def parse_target(arg: str) -> tuple[str, str | None]:
+    if arg.startswith("file://"):
+        parsed = urlparse(arg)
+        path = unquote(parsed.path)
+        frag = unquote(parsed.fragment)
+    else:
+        path, frag = arg, ""
+    match = re.match(r"^[Ll]?(\d+)", frag)
+    return path, (match.group(1) if match else None)
+
+
+def build_nvim_cmd(parsed: list[tuple[str, str | None]]) -> list[str]:
+    if not parsed:
+        return ["nvim"]
+    if len(parsed) == 1 and parsed[0][1] is not None:
+        return ["nvim", f"+{parsed[0][1]}", "--", parsed[0][0]]
+    return ["nvim", "--", *(p for p, _ in parsed)]
+
+
+def is_socket_path(path: str) -> bool:
+    try:
+        return stat.S_ISSOCK(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def find_kitty_socket() -> str:
+    sock = os.environ.get("KITTY_LISTEN_ON", "")
+    if sock.startswith("unix:"):
+        return sock
+    for pid in (os.environ.get("KITTY_PID", ""), str(os.getppid())):
+        if pid:
+            candidate = f"/tmp/kitty-{pid}"
+            if is_socket_path(candidate):
+                return f"unix:{candidate}"
+    return sock
+
+
+def run_kitten(kitty_sock: str, args: list[str], capture_output: bool = False) -> subprocess.CompletedProcess[str]:
+    pass_fds: tuple[int, ...] = ()
+    if kitty_sock.startswith("fd:"):
+        fd_str = kitty_sock.split(":", 1)[1]
+        if fd_str.isdigit():
+            pass_fds = (int(fd_str),)
+    if capture_output:
+        return subprocess.run(
+            ["kitten", "@", "--to", kitty_sock, *args],
+            capture_output=True,
+            text=True,
+            pass_fds=pass_fds,
+        )
+    return subprocess.run(
+        ["kitten", "@", "--to", kitty_sock, *args],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        pass_fds=pass_fds,
+    )
+
+
+def descendant_pids(root_pid: int, max_depth: int = 3) -> list[int]:
+    seen: set[int] = set()
+    order: list[int] = []
+    queue: deque[tuple[int, int]] = deque([(root_pid, 0)])
+    while queue:
+        pid, depth = queue.popleft()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        order.append(pid)
+        if depth >= max_depth:
+            continue
+        for child_file in glob.glob(f"/proc/{pid}/task/*/children"):
+            try:
+                with open(child_file) as f:
+                    for tok in f.read().split():
+                        if tok.isdigit():
+                            queue.append((int(tok), depth + 1))
+            except OSError:
+                continue
+    return order
+
+
+def extract_listen_arg(cmdline: list[str]) -> str | None:
+    for i, arg in enumerate(cmdline):
+        if arg == "--listen" and i + 1 < len(cmdline):
+            return cmdline[i + 1]
+        if arg.startswith("--listen="):
+            return arg.split("=", 1)[1]
+    return None
+
+
+def find_nvim_socket_for_process(pid: int, cmdline: list[str], win_env: dict[str, str]) -> str | None:
+    listen = extract_listen_arg(cmdline)
+    if listen and is_socket_path(listen):
+        return listen
+
+    runtime_dirs: list[str] = []
+    for d in (
+        win_env.get("XDG_RUNTIME_DIR", ""),
+        os.environ.get("XDG_RUNTIME_DIR", ""),
+        f"/run/user/{os.getuid()}",
+    ):
+        if d and d not in runtime_dirs:
+            runtime_dirs.append(d)
+
+    user = getpass.getuser()
+    for candidate_pid in descendant_pids(pid):
+        for rdir in runtime_dirs:
+            sock = os.path.join(rdir, f"nvim.{candidate_pid}.0")
+            if is_socket_path(sock):
+                return sock
+        for sock in glob.glob(f"/tmp/nvim.{user}/*/nvim.{candidate_pid}.0"):
+            if is_socket_path(sock):
+                return sock
+    return None
+
+
+def find_running_nvim_in_kitty(kitty_sock: str) -> tuple[int, str] | None:
+    res = run_kitten(kitty_sock, ["ls"], capture_output=True)
+    if res.returncode != 0:
+        return None
+    try:
+        os_windows = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return None
+
+    current_win_id = os.environ.get("KITTY_WINDOW_ID", "")
+    target_os_win = None
+    if current_win_id.isdigit():
+        wid = int(current_win_id)
+        for ow in os_windows:
+            for tab in ow.get("tabs", []):
+                if any(w.get("id") == wid for w in tab.get("windows", [])):
+                    target_os_win = ow
+                    break
+            if target_os_win is not None:
+                break
+    if target_os_win is None:
+        for ow in os_windows:
+            if ow.get("is_focused"):
+                target_os_win = ow
+                break
+    if target_os_win is None and os_windows:
+        target_os_win = os_windows[0]
+    if target_os_win is None:
+        return None
+
+    candidates: list[tuple[float, int, str]] = []
+    for tab in target_os_win.get("tabs", []):
+        for win in tab.get("windows", []):
+            win_id = win.get("id")
+            if win_id is None:
+                continue
+            win_env = win.get("env") or {}
+            procs: list[tuple[int, list[str]]] = []
+            for fg in win.get("foreground_processes") or []:
+                fg_pid = fg.get("pid")
+                fg_cmd = fg.get("cmdline") or []
+                if isinstance(fg_pid, int) and fg_cmd:
+                    procs.append((fg_pid, fg_cmd))
+            root_pid = win.get("pid")
+            root_cmd = win.get("cmdline") or []
+            if isinstance(root_pid, int) and root_cmd:
+                procs.append((root_pid, root_cmd))
+
+            for proc_pid, cmdline in procs:
+                if os.path.basename(cmdline[0]) != "nvim":
+                    continue
+                nvim_sock = find_nvim_socket_for_process(proc_pid, cmdline, win_env)
+                if nvim_sock:
+                    last_focused = float(win.get("last_focused_at") or 0.0)
+                    candidates.append((last_focused, win_id, nvim_sock))
+                    break
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    _, best_win_id, best_sock = candidates[0]
+    return best_win_id, best_sock
+
+
+def open_in_existing_nvim(kitty_sock: str, win_id: int, nvim_sock: str, parsed: list[tuple[str, str | None]]) -> bool:
+    if parsed:
+        paths = [os.path.abspath(p) for p, _ in parsed]
+        res = subprocess.run(
+            ["nvim", "--server", nvim_sock, "--remote", *paths],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if res.returncode != 0:
+            return False
+        if len(parsed) == 1 and parsed[0][1] is not None:
+            subprocess.run(
+                ["nvim", "--server", nvim_sock, "--remote-send", f"<C-\\><C-n>:{parsed[0][1]}<CR>zz"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+    run_kitten(kitty_sock, ["focus-window", "--match", f"id:{win_id}"])
+    return True
+
+
+def main() -> None:
+    parsed = [parse_target(a) for a in sys.argv[1:]]
+    cmd = build_nvim_cmd(parsed)
+    kitty_sock = find_kitty_socket()
+    if kitty_sock:
+        existing = find_running_nvim_in_kitty(kitty_sock)
+        if existing is not None:
+            win_id, nvim_sock = existing
+            if open_in_existing_nvim(kitty_sock, win_id, nvim_sock, parsed):
+                return
+        launch_args = ["launch", "--type=tab", "--cwd=current"]
+        win_id = os.environ.get("KITTY_WINDOW_ID", "")
+        if win_id:
+            launch_args.extend(["--source-window", f"id:{win_id}"])
+        launch_args.extend(["--", *cmd])
+        res = run_kitten(kitty_sock, launch_args)
+        if res.returncode == 0:
+            return
+    os.execvp("kitty", ["kitty", *cmd])
+
+
+if __name__ == "__main__":
+    main()

@@ -87,4 +87,5 @@ alias n="nvim"
 alias q="exit"
 
 alias refresh='source ~/.zshrc'
+alias gem='ssh gem'
 # ===END===
