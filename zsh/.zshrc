@@ -74,6 +74,7 @@ alias install='paru -S'
 alias search='paru'
 alias remove='paru -Rns'
 alias cleanup='paru -Rns $(pacman -Qtdq)'
+alias mirrors='sudo reflector --country Turkey,Germany,Bulgaria,Greece,Netherlands --protocol https --age 12 --latest 20 --fastest 10 --sort rate --verbose --save /etc/pacman.d/mirrorlist'
 
 alias ls='lsd'
 alias l='lsd -l'
